@@ -140,14 +140,16 @@ impl Transys {
             self.constraint.dedup();
             self.rearrange(&mut rst);
             info!("trivial simplified ts: {}", self.statistic());
-        }
-        if cfg.preproc && cfg.scorr {
-            let scorr = Scorr::new(self, cfg, rst);
-            (self, rst) = scorr.scorr();
-        }
-        if cfg.preproc && cfg.frts {
-            let frts = FrTs::new(self, cfg, rst);
-            (self, rst) = frts.fr();
+
+            if cfg.scorr {
+                let scorr = Scorr::new(self, cfg, rst);
+                (self, rst) = scorr.scorr();
+            }
+            self.strash(&mut rst);
+            if cfg.frts {
+                let frts = FrTs::new(self, cfg, rst);
+                (self, rst) = frts.fr();
+            }
         }
         info!("preprocessed ts has {}", self.statistic());
         (self, rst)

@@ -408,6 +408,9 @@ impl Engine for IC3 {
                 return self.finish_with_result(McResult::UNSAT);
             }
             self.propagate_to_inf();
+            let before = self.frame.inf.len();
+            self.propagate_to_inf4();
+            info!("inf4 len={}", self.frame.inf.len() - before);
             self.render_progress();
         }
     }

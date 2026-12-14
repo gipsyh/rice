@@ -90,5 +90,5 @@ lto = true
 panic = "abort"
 strip = true
 
-# [profile.dev]
-# opt-level = 3
+[profile.dev]
+opt-level = 3

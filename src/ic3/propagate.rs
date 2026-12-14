@@ -1,9 +1,9 @@
 use crate::{
-    gipsat::TransysSolver,
+    gipsat::{DagCnfSolver, TransysSolver},
     ic3::{IC3, frame::FrameLemma, mic::MicType},
     transys::TransysIf,
 };
-use logicrs::{LitOrdVec, LitVec, satif::Satif};
+use logicrs::{LitOrdVec, LitVec, LitVvec, satif::Satif};
 use rand::seq::SliceRandom;
 use std::time::Instant;
 
@@ -64,27 +64,31 @@ impl IC3 {
         false
     }
 
-    pub fn propagete_to_inf_rec(&mut self, lastf: &mut Vec<FrameLemma>, ctp: LitVec) -> bool {
+    pub fn propagete_to_inf_rec(
+        &mut self,
+        lastf: &mut Vec<FrameLemma>,
+        ctp: LitVec,
+        slv: &mut TransysSolver,
+        count: &mut usize,
+    ) -> bool {
         let ctp = LitOrdVec::new(ctp);
         let Some(lidx) = lastf.iter().position(|l| l.subsume(&ctp)) else {
             return false;
         };
-        let mut lemma = lastf.swap_remove(lidx);
+        let lemma = lastf.swap_remove(lidx);
         loop {
-            if self.inf_solver.inductive(&lemma, true) {
-                if let Some(po) = &mut lemma.po {
-                    self.obligations.remove(po);
-                }
-                self.add_inf_lemma(lemma.as_litvec().clone());
+            if slv.inductive(&lemma, true) {
+                slv.add_clause(&!lemma.as_litvec());
+                *count += 1;
                 return true;
             } else {
                 let target = self.tsctx.lits_next(lemma.as_litvec());
                 let (ctp, _) = self.lift.lift(
-                    &mut self.inf_solver,
+                    slv,
                     target.iter().chain(self.tsctx.constraint.iter()),
                     |i, _| i == 0,
                 );
-                if !self.propagete_to_inf_rec(lastf, ctp) {
+                if !self.propagete_to_inf_rec(lastf, ctp, slv, count) {
                     return false;
                 }
             }
@@ -92,31 +96,31 @@ impl IC3 {
     }
 
     pub fn propagate_to_inf(&mut self) {
-        let start = Instant::now();
+        // Keep recursive pushes local to this comparison.
+        let mut slv = self.inf_solver.clone();
+        let mut count = 0;
         let mut lastf = self.frame.last().clone();
         lastf.shuffle(&mut self.rng);
-        while let Some(mut lemma) = lastf.pop() {
+        while let Some(lemma) = lastf.pop() {
             loop {
-                if self.inf_solver.inductive(&lemma, true) {
-                    if let Some(po) = &mut lemma.po {
-                        self.obligations.remove(po);
-                    }
-                    self.add_inf_lemma(lemma.as_litvec().clone());
+                if slv.inductive(&lemma, true) {
+                    slv.add_clause(&!lemma.as_litvec());
+                    count += 1;
                     break;
                 } else {
                     let target = self.tsctx.lits_next(lemma.as_litvec());
                     let (ctp, _) = self.lift.lift(
-                        &mut self.inf_solver,
+                        &mut slv,
                         target.iter().chain(self.tsctx.constraint.iter()),
                         |i, _| i == 0,
                     );
-                    if !self.propagete_to_inf_rec(&mut lastf, ctp) {
+                    if !self.propagete_to_inf_rec(&mut lastf, ctp, &mut slv, &mut count) {
                         break;
                     }
                 }
             }
         }
-        self.statistic.propagate.push_inf_time += start.elapsed();
+        log::info!("inf len={count}");
     }
 
     pub fn propagate_to_inf2(&mut self) {
@@ -157,6 +161,114 @@ impl IC3 {
         }
         for c in cand {
             self.add_inf_lemma(c);
+        }
+        self.statistic.propagate.push_inf_time += start.elapsed();
+    }
+
+    /// Find the largest jointly inductive subset of the last frame (Houdini).
+    pub fn propagate_to_inf3(&mut self) {
+        let mut remaining = self.frame.last().len();
+        if remaining == 0 {
+            return;
+        }
+        let start = Instant::now();
+        let mut slv = cadical::CaDiCaL::new();
+        self.tsctx.load_trans(&mut slv, true);
+        for lemma in self.frame.inf.iter() {
+            slv.add_clause(&!lemma.as_litvec());
+        }
+
+        let mut enabled = LitVec::new_with_cap(remaining);
+        let mut violations = LitVec::new_with_cap(remaining);
+        for lemma in self.frame.last().iter() {
+            // A frame lemma stores the excluded cube q. Encode
+            // (active -> !q) and (violated <-> active & q').
+            let active = slv.new_var().lit();
+            let violated = slv.new_var().lit();
+            let mut clause = !lemma.as_litvec();
+            clause.push(!active);
+            slv.add_clause(&clause);
+            let mut next = self.tsctx.lits_next(lemma.as_litvec());
+            next.push(active);
+            for clause in LitVvec::cnf_and(violated, &next) {
+                slv.add_clause(&clause);
+            }
+            enabled.push(active);
+            violations.push(violated);
+        }
+        slv.add_clause(&violations);
+
+        while remaining > 0 && !self.is_interrupted() {
+            if !slv.solve(&enabled) {
+                // Removing lemmas in reverse keeps the remaining indices valid.
+                for (i, active) in enabled.iter().enumerate().rev() {
+                    if active.polarity() {
+                        let lemma = &self.frame.last()[i];
+                        if let Some(po) = &lemma.po {
+                            self.obligations.remove(po);
+                        }
+                        self.add_inf_lemma(lemma.as_litvec().clone());
+                    }
+                }
+                break;
+            }
+
+            // The same transition refutes every subset containing a violated lemma.
+            let before = remaining;
+            for (active, &violated) in enabled.iter_mut().zip(&violations) {
+                if active.polarity() && slv.sat_value(violated) == Some(true) {
+                    *active = !*active;
+                    remaining -= 1;
+                }
+            }
+            assert!(remaining < before);
+        }
+        self.statistic.propagate.push_inf_time += start.elapsed();
+    }
+
+    fn push_inf_candidates(&mut self, indices: Vec<usize>) {
+        // Removing lemmas in reverse keeps the remaining indices valid.
+        for i in indices.into_iter().rev() {
+            let lemma = &self.frame.last()[i];
+            if let Some(po) = &lemma.po {
+                self.obligations.remove(po);
+            }
+            self.add_inf_lemma(lemma.as_litvec().clone());
+        }
+    }
+
+    /// Houdini with GIPSAT. Only the disjunction of next-state violations is temporary.
+    pub fn propagate_to_inf4(&mut self) {
+        if self.frame.last().is_empty() || self.is_interrupted() {
+            return;
+        }
+        let start = Instant::now();
+        let mut rel = self.tsctx.rel.clone();
+        let mut candidates = Vec::with_capacity(self.frame.last().len());
+        for (i, cube) in self.frame.last().iter().enumerate() {
+            // Register both gates in the DAG so GIPSAT can follow their dependencies.
+            let holds = !rel.new_and(cube.iter());
+            let violated = rel.new_and(cube.iter().map(|&l| self.tsctx.next(l)));
+            candidates.push((i, holds, violated));
+        }
+        let mut slv = DagCnfSolver::new(&rel);
+        for &c in &self.tsctx.constraint {
+            slv.add_clause(&[c]);
+        }
+        for lemma in self.frame.inf.iter() {
+            slv.add_clause(&!lemma.as_litvec());
+        }
+
+        while !candidates.is_empty() && !self.is_interrupted() {
+            let current: LitVec = candidates.iter().map(|&(_, holds, _)| holds).collect();
+            let violations: LitVec = candidates.iter().map(|&(_, _, v)| v).collect();
+            if !slv.solve_with_constraint(&current, vec![violations]) {
+                self.push_inf_candidates(candidates.into_iter().map(|(i, _, _)| i).collect());
+                break;
+            }
+            let before = candidates.len();
+            candidates.retain(|&(_, _, v)| slv.sat_value(v) != Some(true));
+            assert!(candidates.len() < before);
         }
         self.statistic.propagate.push_inf_time += start.elapsed();
     }

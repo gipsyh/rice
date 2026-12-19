@@ -45,7 +45,7 @@ impl DagCnfSolver {
         }
     }
 
-    pub fn simplify_satisfied_clauses(&mut self, mut clauses: Gvec<CRef>) -> Gvec<CRef> {
+    pub(super) fn simplify_satisfied_clauses(&mut self, mut clauses: Gvec<CRef>) -> Gvec<CRef> {
         let mut i = 0;
         'm: while i < clauses.len() {
             let cid = clauses[i];
@@ -55,7 +55,7 @@ impl DagCnfSolver {
                 match self.value.v(cls[j]) {
                     Lbool::TRUE => {
                         clauses.swap_remove(i);
-                        self.detach_clause(cid);
+                        self.cdb.free(cid);
                         continue 'm;
                     }
                     Lbool::FALSE => {
@@ -64,7 +64,7 @@ impl DagCnfSolver {
                                 cls.slice().iter().any(|&l| self.value.v(l) == Lbool::TRUE)
                             );
                             clauses.swap_remove(i);
-                            self.detach_clause(cid);
+                            self.cdb.free(cid);
                             continue 'm;
                         } else {
                             cls.swap_remove(j);
@@ -78,6 +78,12 @@ impl DagCnfSolver {
             i += 1;
         }
         clauses
+    }
+
+    pub(super) fn clean_removed_watchers(&mut self) {
+        for ws in self.watchers.wtrs.iter_mut() {
+            ws.retain(|w| !self.cdb.get(w.clause).is_removed());
+        }
     }
 
     pub fn simplify_satisfied(&mut self) {
@@ -99,6 +105,9 @@ impl DagCnfSolver {
         simplified += trans.len();
         self.cdb.trans = self.simplify_satisfied_clauses(trans);
         simplified -= self.cdb.trans.len();
+        if simplified != 0 {
+            self.clean_removed_watchers();
+        }
         self.simplify.last_num_assign = self.trail.len();
         trace!(
             "gipsat simplifies {simplified} statisfied clauses in {:?}",

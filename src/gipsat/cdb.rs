@@ -422,6 +422,7 @@ impl DagCnfSolver {
             *entry += 1;
         }
         let lemmas = take(&mut self.cdb.lemmas);
+        let before = lemmas.len();
         self.cdb.lemmas = self.simplify_satisfied_clauses(lemmas);
         for cref in take(&mut self.cdb.lemmas) {
             let cls = self.cdb.get(cref);
@@ -431,10 +432,13 @@ impl DagCnfSolver {
                 if *r == 0 {
                     lazy_remove_map.remove(&lemma);
                 }
-                self.detach_clause(cref);
+                self.cdb.free(cref);
             } else {
                 self.cdb.lemmas.push(cref);
             }
+        }
+        if self.cdb.lemmas.len() < before {
+            self.clean_removed_watchers();
         }
     }
 

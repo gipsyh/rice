@@ -85,14 +85,14 @@ impl IC3 {
             self.pred_prop_get_bad()
         } else {
             let start = Instant::now();
-            assert!(self.tsctx.num_prop() == 1);
-            let res = self.solvers.last_mut().unwrap().solve(&[self.tsctx.bad[0]]);
+            let level = self.level();
+            let res = self.solvers[level].solve(&[self.tsctx.bad[self.prop]]);
             self.statistic.block.get_bad_time += start.elapsed();
             res.then(|| {
                 if self.cfg.full_bad {
-                    self.get_full_pred(self.solvers.len())
+                    self.get_full_pred(level + 1)
                 } else {
-                    self.get_pred(self.solvers.len(), true)
+                    self.get_pred(level + 1, true)
                 }
             })
         }

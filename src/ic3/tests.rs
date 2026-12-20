@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     McState,
     bmc::{BMC, BMCConfig},
-    tracer::{StateTracerIf, TracerIf, state_channel_tracer},
+    tracer::{StateTracerIf, TracerIf, state_channel_tracer, witness_channel_tracer},
 };
 
 /// Two-bit counter from zero; bad when equal to `bad`.
@@ -108,4 +108,133 @@ fn bound_does_not_prevent_a_proof() {
         assert_eq!(result, McResult::UNSAT);
         assert_eq!(events.iter().filter(|&&r| r == McResult::UNSAT).count(), 1);
     }
+}
+
+#[test]
+fn reuses_a_fixed_point_only_if_it_excludes_the_new_bad() {
+    let mut ts = stuck_latch();
+    let bad = ts.bad[0];
+    ts.bad.extend([bad, !bad]);
+    let mut cfg = IC3Config::default();
+    cfg.preproc.preproc = false;
+    let mut ic3 = IC3::new(cfg, ts, VarSymbols::default());
+    let (tx, rx) = state_channel_tracer();
+    ic3.add_tracer(Box::new(tx));
+    use McResult::*;
+    assert_eq!(ic3.check().as_slice(), &[UNSAT, UNSAT, SAT(0)]);
+    // All properties queried the same base solver. P1 used the invariant
+    // learned for P0, so it needed no further blocking rounds.
+    assert!(ic3.solvers[0].statistic().num_solve >= 3);
+    assert!(ic3.frame.len() > 1);
+    let second: Vec<_> = rx.try_iter().filter(|(p, _)| *p == 1).collect();
+    assert_eq!(
+        second,
+        [
+            (1, McState::Running(Some(0))),
+            (1, McState::Finished(UNSAT))
+        ]
+    );
+}
+
+#[test]
+fn selected_properties_have_independent_bounds_and_witnesses() {
+    use McResult::*;
+    let mut ts = counter(3);
+    let lo = ts.latch[0].lit();
+    let hi = ts.latch[1].lit();
+    ts.bad.extend([lo, !lo, hi, !hi]);
+    for pred_prop in [false, true] {
+        let mut cfg = IC3Config {
+            pred_prop,
+            ..Default::default()
+        };
+        cfg.prop = vec![1, 0, 3, 2];
+        cfg.end = 2;
+        let mut ic3 = IC3::new(cfg, ts.clone(), VarSymbols::default());
+        let (tx, rx) = state_channel_tracer();
+        let (ctx, crx) = witness_channel_tracer();
+        ic3.add_tracer(Box::new(tx));
+        ic3.add_tracer(Box::new(ctx));
+        assert_eq!(
+            ic3.check().as_slice(),
+            &[Unknown(Some(2)), SAT(1), SAT(0), SAT(2), Unknown(None)]
+        );
+        let finished: Vec<_> = rx
+            .try_iter()
+            .filter_map(|(id, state)| state.into_finished().ok().map(|r| (id, r)))
+            .collect();
+        assert_eq!(
+            finished,
+            [(1, SAT(1)), (0, Unknown(Some(2))), (3, SAT(2)), (2, SAT(0))]
+        );
+        let witnesses: Vec<_> = crx
+            .try_iter()
+            .map(|cert| {
+                let cex = cert.into_bl().unwrap().into_sat().unwrap();
+                (cex.prop, cex.len() - 1)
+            })
+            .collect();
+        assert_eq!(witnesses, [(1, 1), (3, 2), (2, 0)]);
+    }
+}
+
+#[test]
+fn interruption_stops_the_batch_and_reports_pending_properties_once() {
+    use McResult::*;
+    let mut ts = counter(3);
+    ts.bad.extend([Lit::TRUE, Lit::FALSE]);
+    let mut ic3 = ic3(usize::MAX, false, ts);
+    ic3.add_tracer(Box::new(TerminateAtDepth(ic3.get_ctrl(), 2)));
+    let (tx, rx) = state_channel_tracer();
+    ic3.add_tracer(Box::new(tx));
+    assert_eq!(
+        ic3.check().as_slice(),
+        &[Unknown(Some(1)), Unknown(None), Unknown(None)]
+    );
+    let pending: Vec<_> = rx.try_iter().filter(|(prop, _)| *prop != 0).collect();
+    assert_eq!(
+        pending,
+        [
+            (1, McState::Finished(Unknown(None))),
+            (2, McState::Finished(Unknown(None)))
+        ]
+    );
+}
+
+#[test]
+fn local_bmc_can_check_a_shorter_obligation_after_refinement() {
+    let cfg = IC3Config {
+        abs_trans: true,
+        ..Default::default()
+    };
+    let mut ic3 = IC3::new(cfg, counter(1), VarSymbols::default());
+    assert!(!ic3.check_cex_by_bmc(2));
+    assert!(ic3.check_cex_by_bmc(1));
+    assert_eq!(ic3.cex().len(), 2);
+}
+
+#[test]
+fn proofs_do_not_share_temporary_initialization_variables() {
+    let mut ts = Transys::new();
+    let input = ts.new_var();
+    ts.input.push(input);
+    let a = ts.new_var();
+    let b = ts.new_var();
+    ts.add_latch(a, Some(input.lit()), a.lit());
+    ts.add_latch(b, Some(input.lit()), b.lit());
+    let differs = ts.rel.new_xor(a.lit(), b.lit());
+    ts.bad.extend([differs, a.lit(), differs]);
+    let mut cfg = IC3Config::default();
+    cfg.preproc.preproc = false;
+    let mut ic3 = IC3::new(cfg, ts, VarSymbols::default());
+    let (tx, rx) = witness_channel_tracer();
+    ic3.add_tracer(Box::new(tx));
+    use McResult::*;
+    assert_eq!(ic3.check().as_slice(), &[UNSAT, SAT(0), UNSAT]);
+    let proofs: Vec<_> = rx
+        .try_iter()
+        .filter_map(|c| c.into_bl().unwrap().into_unsat().ok())
+        .map(|p| p.prop)
+        .collect();
+    assert_eq!(proofs, [0, 2]);
 }

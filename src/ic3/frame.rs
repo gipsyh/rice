@@ -68,6 +68,20 @@ impl Frames {
         self.frames.push(Frame::new());
     }
 
+    /// Reconstruct F[i] from the delta frames and the inductive lemmas.
+    pub fn lemmas_from(&self, i: usize) -> impl Iterator<Item = &LitVec> {
+        self.frames[i..]
+            .iter()
+            .flat_map(|f| f.iter())
+            .chain(self.inf.iter())
+            .map(|l| l.as_litvec())
+    }
+
+    /// An empty delta makes F[i] equal to its successor (possibly F[infinity]).
+    pub fn fixed_point(&self) -> Option<usize> {
+        self.frames.iter().position(|f| f.is_empty())
+    }
+
     pub fn extend_to(&mut self, var: Var) {
         self.tmp_lit_set.extend_to(var);
     }
@@ -287,19 +301,8 @@ impl IC3 {
     }
 
     pub fn inner_invariant(&mut self) -> Vec<LitVec> {
-        let mut invariants: Vec<_> = self
-            .frame
-            .inf
-            .iter()
-            .map(|c| c.as_litvec().clone())
-            .collect();
-        if let Some(invariant) = self.frame.frames.iter().position(|frame| frame.is_empty()) {
-            for i in invariant..self.frame.len() {
-                for cube in self.frame[i].iter() {
-                    invariants.push(cube.as_litvec().clone());
-                }
-            }
-            invariants
+        if let Some(invariant) = self.frame.fixed_point() {
+            self.frame.lemmas_from(invariant).cloned().collect()
         } else {
             self.propagate_to_inf2();
             self.frame

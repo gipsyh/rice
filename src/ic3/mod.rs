@@ -158,6 +158,9 @@ impl IC3Config {
     }
 }
 
+/// Incremental IC3 over the selected bad literals. Each search starts at
+/// frame zero and strengthens the same sequence of reachability bounds.
+/// Attach a witness_channel_tracer before check() to collect all certificates.
 #[derive(Deref, DerefMut)]
 pub struct IC3 {
     #[deref]
@@ -168,6 +171,10 @@ pub struct IC3 {
     #[allow(unused)]
     symbols: VarSymbols,
     tsctx: Grc<TransysCtx>,
+    /// Index in the filtered transition system. Tracers use the original ID.
+    prop: usize,
+    /// Frontier for this property. Later frames may already exist.
+    level: usize,
     solvers: Vec<TransysSolver>,
     inf_solver: TransysSolver,
     ts_top_lv: VarMap<usize>,
@@ -205,20 +212,23 @@ impl IC3 {
     fn complete_depth(&mut self, depth: usize) -> Option<McResult> {
         self.completed_depth = Some(depth);
         let result = McResult::Unknown(Some(depth));
-        let prop = self.rst.bwd_prop(0);
+        let prop = self.rst.bwd_prop(self.prop);
         self.set_result(prop, result);
         if depth < self.cfg.end {
             return None;
         }
         info!("IC3 reached bound {depth}, stopping search");
-        self.finish_progress(result);
         Some(result)
     }
 
-    fn finish_with_result(&mut self, result: McResult) -> MpMcResult {
-        let prop = self.rst.bwd_prop(0);
+    fn finish_property(&mut self, result: McResult) {
+        let prop = self.rst.bwd_prop(self.prop);
         self.set_result(prop, result);
-        if self.tracer.need_cert() && !result.is_unknown() {
+        // EngineBase emits only definitive results. Finish bounded searches
+        // here as well, before starting the next property.
+        if result.is_unknown() {
+            self.tracer.trace_state(prop, McState::Finished(result));
+        } else if self.tracer.need_cert() {
             let cert = match result {
                 McResult::UNSAT => McBlCertificate::UNSAT(self.proof()),
                 McResult::SAT(_) => McBlCertificate::SAT(self.cex()),
@@ -226,21 +236,24 @@ impl IC3 {
             };
             self.tracer.trace_cert(&McCertificate::Bl(cert));
         }
-        self.finish_progress(result);
-        self.finish_checking()
     }
 
     #[inline]
     pub fn level(&self) -> usize {
-        self.solvers.len() - 1
+        self.level
     }
 
-    fn extend(&mut self) {
-        let nl = self.solvers.len();
-        debug!("extending IC3 to level {nl}");
+    /// Reuse the solver for F[level] if a previous property reached it.
+    /// Returns true if this extends the shared frame sequence.
+    fn activate_frame(&mut self, level: usize) -> bool {
+        self.level = level;
         if let Some(predprop) = self.predprop.as_mut() {
-            predprop.extend(self.frame.inf.iter().map(|l| l.as_litvec()));
+            predprop.extend(self.frame.lemmas_from(level));
         }
+        if level < self.solvers.len() {
+            return false;
+        }
+        debug!("extending IC3 to level {level}");
         let solver = self.inf_solver.clone();
         self.solvers.push(solver);
         self.frame.extend();
@@ -264,6 +277,7 @@ impl IC3 {
                 self.tsctx.add_init(i.var(), Lit::constant(i.polarity()));
             }
         }
+        true
     }
 }
 
@@ -305,6 +319,8 @@ impl IC3 {
             ts,
             symbols,
             tsctx,
+            prop: 0,
+            level: 0,
             activity,
             solvers: Vec::new(),
             inf_solver,
@@ -340,23 +356,33 @@ impl IC3 {
     }
 }
 
-impl Engine for IC3 {
-    fn check(&mut self) -> MpMcResult {
-        let prop = self.rst.bwd_prop(0);
+impl IC3 {
+    fn switch_property(&mut self, prop: usize) {
+        // The transition relation, delta frames, SAT clauses and activities
+        // survive. Paths to the previous bad do not.
+        self.prop = prop;
+        self.level = 0;
+        self.completed_depth = None;
+        self.obligations.clear();
+        self.frame.clear_po();
+        self.localabs.clear_cex();
+    }
+
+    fn check_property(&mut self) -> McResult {
         if self.predprop.is_some() {
-            self.tracer.trace_state(prop, McState::Running(Some(0)));
+            self.trace_depth(0);
             if !self.prep_prop_base() {
-                return self.finish_with_result(McResult::SAT(0));
+                return McResult::SAT(0);
             }
-            if self.complete_depth(0).is_some() {
-                return self.finish_checking();
+            if let Some(result) = self.complete_depth(0) {
+                return result;
             }
         }
-        self.extend();
+        self.activate_frame(0);
         self.render_progress();
         loop {
             let depth = self.level() + usize::from(self.predprop.is_some());
-            self.tracer.trace_state(prop, McState::Running(Some(depth)));
+            self.trace_depth(depth);
             let start = Instant::now();
             debug!("blocking phase begin");
             loop {
@@ -370,7 +396,7 @@ impl Engine for IC3 {
                 };
                 if let Some(result) = terminal {
                     self.statistic.block.overall_time += start.elapsed();
-                    return self.finish_with_result(result);
+                    return result;
                 }
                 if let Some((bad, inputs)) = self.get_bad() {
                     debug!("bad state found in frame {}", self.level());
@@ -391,17 +417,37 @@ impl Engine for IC3 {
             debug!("blocking phase end");
             self.statistic.block.overall_time += start.elapsed();
             self.filog.log(Level::Info, self.frame.statistic(true));
-            let depth = self.level() + usize::from(self.predprop.is_some());
-            if self.complete_depth(depth).is_some() {
-                return self.finish_checking();
+            if let Some(result) = self.complete_depth(depth) {
+                return result;
             }
-            self.extend();
+            let level = self.level();
+            // A fixed point from a previous search is inductive, but may
+            // intersect the new bad. Test it before replaying the prefix.
+            if level == 0
+                && self.frame.len() > 1
+                && let Some(i) = self.frame.fixed_point()
+                && !self.solvers[i].solve(&[self.tsctx.bad[self.prop]])
+            {
+                debug!("reused IC3 fixed point at frame {i}");
+                return McResult::UNSAT;
+            }
+            // Blocking has now established safety through this equality.
+            if level > 0 && level + 1 < self.frame.len() && self.frame[level].is_empty() {
+                return McResult::UNSAT;
+            }
+            let fresh = self.activate_frame(level + 1);
             self.render_progress();
-            let start = Instant::now();
-            let propagate = self.propagate(None);
-            self.statistic.propagate.overall_time += start.elapsed();
-            if propagate {
-                return self.finish_with_result(McResult::UNSAT);
+            // New lemmas can enable pushes even within the cached prefix.
+            if self.frame.early <= level {
+                let start = Instant::now();
+                let propagate = self.propagate(None);
+                self.statistic.propagate.overall_time += start.elapsed();
+                if propagate {
+                    return McResult::UNSAT;
+                }
+            }
+            if !fresh {
+                continue;
             }
             self.propagate_to_inf();
             let before = self.frame.inf.len();
@@ -409,6 +455,34 @@ impl Engine for IC3 {
             info!("inf4 len={}", self.frame.inf.len() - before);
             self.render_progress();
         }
+    }
+}
+
+impl Engine for IC3 {
+    fn support_multi_prop() -> bool {
+        true
+    }
+
+    fn check(&mut self) -> MpMcResult {
+        let mut result = McResult::Unknown(None);
+        let count = self.tsctx.num_prop();
+        for prop in 0..count {
+            if self.is_interrupted() {
+                result = McResult::Unknown(None);
+                for pending in prop..count {
+                    let id = self.rst.bwd_prop(pending);
+                    self.tracer.trace_state(id, McState::Finished(result));
+                }
+                break;
+            }
+            if prop > 0 {
+                self.switch_property(prop);
+            }
+            result = self.check_property();
+            self.finish_property(result);
+        }
+        self.finish_progress(result);
+        self.result.clone()
     }
 
     fn set_ui(&mut self, renderer: UiRenderer) {
@@ -435,34 +509,36 @@ impl Engine for IC3 {
 }
 
 impl IC3 {
+    /// Proof for the active (or last checked) property, if proved.
     pub fn proof(&mut self) -> BlProof {
         let mut proof = self.ots.clone();
-        if let Some(iv) = self.rst.init_var() {
+        // Migration adds proof-local variables to the reverse map.
+        let mut rst = self.rst.clone();
+        if let Some(iv) = rst.init_var() {
             let piv = proof.add_init_var();
-            self.rst.add_restore(iv, piv);
+            rst.add_restore(iv, piv);
         }
         let mut invariants = self.inner_invariant();
         for c in self.ts.constraint.clone() {
-            proof
-                .rel
-                .migrate(&self.ts.rel, c.var(), &mut self.rst.bvmap);
+            proof.rel.migrate(&self.ts.rel, c.var(), &mut rst.bvmap);
             invariants.push(LitVec::from(!c));
         }
         let mut invariants: LitVvec = invariants
             .iter()
-            .map(|l| LitVec::from_iter(l.iter().map(|l| self.rst.restore(*l))))
+            .map(|l| LitVec::from_iter(l.iter().map(|l| rst.restore(*l))))
             .collect();
-        invariants.extend(self.rst.eq_invariant());
+        invariants.extend(rst.eq_invariant());
         let certifaiger_dnf: Vec<_> = invariants
             .into_iter()
             .map(|c| proof.rel.new_and(c))
             .collect();
         let invariants = proof.rel.new_or(certifaiger_dnf);
-        let prop = self.rst.bwd_prop(0);
+        let prop = self.rst.bwd_prop(self.prop);
         proof.bad = LitVec::from(proof.rel.new_or([invariants, proof.bad[prop]]));
         BlProof { proof, prop }
     }
 
+    /// Witness for the active (or last checked) property, if violated.
     pub fn cex(&mut self) -> BlCex {
         let mut res = if let Some(res) = self.localabs.cex() {
             res
@@ -491,7 +567,7 @@ impl IC3 {
         for s in res.state.iter_mut() {
             *s = self.rst.restore_eq_state(s);
         }
-        res.prop = self.rst.bwd_prop(0);
+        res.prop = self.rst.bwd_prop(self.prop);
         res.exact_state(&self.ots, true);
         res
     }

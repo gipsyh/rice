@@ -102,7 +102,7 @@ fn cli_parses_single_and_multiple_props() {
 
 #[test]
 fn single_prop_engines_reject_multi_prop_models_without_single_prop() {
-    for engine in ["ic3", "kind", "bmc", "wl-bmc", "wl-kind", "cegar"] {
+    for engine in ["kind", "bmc", "wl-bmc", "wl-kind", "cegar"] {
         // Without --prop on multi-prop btor
         let (ok, stdout, stderr) = run_cli(".btor2", MULTI_BTOR, &[engine]);
         assert!(
@@ -128,7 +128,7 @@ fn single_prop_engines_reject_multi_prop_models_without_single_prop() {
         );
     }
 
-    for engine in ["ic3", "kind", "bmc"] {
+    for engine in ["kind", "bmc"] {
         // Without --prop on multi-prop aag
         let (ok, stdout, stderr) = run_cli(".aag", MULTI_AAG, &[engine]);
         assert!(
@@ -144,6 +144,76 @@ fn single_prop_engines_reject_multi_prop_models_without_single_prop() {
                 .contains("current engine does not support solving multiple properties"),
             "engine={engine} on .aag with --prop 0,1 should fail:\n{stdout}\n{stderr}"
         );
+    }
+}
+
+#[test]
+fn ic3_checks_properties_in_order() {
+    for (args, expected) in [
+        (vec!["ic3"], "P0: UNSAT\nP1: SAT(3)\nP2: UNSAT\n"),
+        (vec!["ic3", "--prop", "2,1"], "P2: UNSAT\nP1: SAT(3)\n"),
+        (vec!["ic3", "--prop", "1", "0"], "P1: SAT(3)\nP0: UNSAT\n"),
+        (
+            vec!["ic3", "--prop", "2", "--prop", "0", "--end", "0"],
+            "P2: UNKNOWN(0)\nP0: UNKNOWN(0)\n",
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_cli(".btor2", MULTI_BTOR, &args);
+        assert!(ok, "{args:?}\n{stdout}\n{stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+    }
+    let (ok, stdout, stderr) = run_cli(".aag", MULTI_AAG, &["ic3"]);
+    assert!(ok, "{stdout}\n{stderr}");
+    assert_eq!(stdout, "P0: UNSAT\nP1: SAT(1)\n");
+}
+
+#[test]
+fn ic3_checks_only_the_current_bad_with_options() {
+    for option in [
+        "--pred-prop",
+        "--abs-trans",
+        "--abs-cst",
+        "--inn",
+        "--ctp",
+        "--mab",
+        "--dynamic",
+    ] {
+        let args = [
+            "--cex",
+            "ic3",
+            "--preproc",
+            "false",
+            "--prop",
+            "2,1,0",
+            option,
+        ];
+        let (ok, stdout, stderr) = run_cli(".btor2", MULTI_BTOR, &args);
+        assert!(ok, "{args:?}\n{stdout}\n{stderr}");
+        assert!(
+            stdout.starts_with("P2: UNSAT\nP1: SAT(3)\nsat\nb1\n"),
+            "{args:?}\n{stdout}"
+        );
+        assert!(stdout.ends_with("P0: UNSAT\n"), "{args:?}\n{stdout}");
+    }
+}
+
+#[test]
+fn ic3_writes_a_separate_certificate_for_each_decided_property() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("result");
+    let args = ["--cert", prefix.to_str().unwrap(), "ic3", "--prop", "2,1,0"];
+    let (ok, stdout, stderr) = run_cli(".btor2", MULTI_BTOR, &args);
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(!prefix.exists());
+    let cex = std::fs::read_to_string(dir.path().join("result_p1")).unwrap();
+    assert!(cex.starts_with("sat\nb1\n"), "{cex}");
+    for id in [2, 0] {
+        let proof = std::fs::read_to_string(dir.path().join(format!("result_p{id}"))).unwrap();
+        // The model has an unsafe sibling. Including every bad in a proof
+        // would make the generated transition system unsafe.
+        let (ok, stdout, stderr) = run_cli(".btor2", &proof, &["ic3"]);
+        assert!(ok, "{stdout}\n{stderr}");
+        assert_eq!(stdout, "P0: UNSAT\n");
     }
 }
 
@@ -229,7 +299,7 @@ fn multi_prop_engine_checks_all_or_selected_props() {
 
 #[test]
 fn engine_trait_support_multi_prop_flags() {
-    assert!(!IC3::support_multi_prop());
+    assert!(IC3::support_multi_prop());
     assert!(!Kind::support_multi_prop());
     assert!(!BMC::support_multi_prop());
     assert!(!WlBMC::support_multi_prop());

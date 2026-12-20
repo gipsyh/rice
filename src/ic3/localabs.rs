@@ -13,7 +13,6 @@ pub struct LocalAbs {
     refine: GHashSet<Var>,
     uts: TransysUnroll<Transys>,
     solver: Box<dyn Satif>,
-    kslv: usize,
     opt: GHashMap<Var, Var>,
     opt_rev: GHashMap<Var, Var>,
     foundcex: bool,
@@ -30,6 +29,10 @@ impl LocalAbs {
         if !cfg.abs_trans {
             refine.extend(ts.next.values().map(|l| l.var()));
         }
+        Self::with_refinement(ts, cfg, refine)
+    }
+
+    fn with_refinement(ts: &Transys, cfg: &IC3Config, refine: GHashSet<Var>) -> Self {
         let mut uts = TransysUnroll::new(ts);
         if cfg.abs_trans {
             uts.enable_optional_connect();
@@ -51,11 +54,14 @@ impl LocalAbs {
             refine,
             uts,
             solver,
-            kslv: 0,
             opt,
             opt_rev,
             foundcex: false,
         }
+    }
+
+    pub fn clear_cex(&mut self) {
+        self.foundcex = false;
     }
 
     pub fn cex(&self) -> Option<BlCex> {
@@ -70,9 +76,9 @@ impl LocalAbs {
         self.refine.contains(&x)
     }
 
-    fn check(&mut self, mut assumps: LitVec) -> Option<LitVec> {
+    fn check(&mut self, prop: usize, mut assumps: LitVec) -> Option<LitVec> {
         let olen = assumps.len();
-        assumps.extend(self.uts.lits_next(&self.uts.ts.bad, self.uts.num_unroll));
+        assumps.push(self.uts.lit_next(self.uts.bad[prop], self.uts.num_unroll));
         if self.solver.solve(&assumps) {
             None
         } else {
@@ -86,13 +92,19 @@ impl LocalAbs {
 impl IC3 {
     pub(super) fn check_cex_by_bmc(&mut self, depth: usize) -> bool {
         debug!("localabs: checking cex by bmc with depth {depth}");
-        self.localabs.uts.unroll_to(depth);
-        for k in self.localabs.kslv + 1..=depth {
+        // A new obligation (or property) can be shallower. Constraints
+        // loaded beyond its endpoint could rule out a real finite witness.
+        // Keep the refined transition variables, but discard that suffix.
+        if depth < self.localabs.uts.num_unroll {
+            let refine = std::mem::take(&mut self.localabs.refine);
+            self.localabs = LocalAbs::with_refinement(&self.ts, &self.cfg, refine);
+        }
+        for k in self.localabs.uts.num_unroll + 1..=depth {
+            self.localabs.uts.unroll();
             self.localabs
                 .uts
                 .load_trans(self.localabs.solver.as_mut(), k, !self.cfg.abs_cst);
         }
-        self.localabs.kslv = depth;
         let mut assump = LitVec::new();
         for (k, v) in self.localabs.opt.iter() {
             if !self.localabs.refine.contains(k) {
@@ -100,7 +112,7 @@ impl IC3 {
             }
         }
         assump.shuffle(&mut self.rng);
-        if let Some(assump) = self.localabs.check(assump) {
+        if let Some(assump) = self.localabs.check(self.prop, assump) {
             for l in assump {
                 let ln = self.localabs.opt_rev[&l.var()];
                 assert!(!self.localabs.refine.contains(&ln));

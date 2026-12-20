@@ -18,8 +18,7 @@ pub struct PredProp {
 impl PredProp {
     pub fn new(uts: TransysUnroll<Transys>) -> Self {
         let mut bts = uts.compile();
-        bts.constraint
-            .extend(uts.bad.iter().chain(&uts.output).map(|&b| !b));
+        bts.constraint.extend(uts.output.iter().map(|&b| !b));
         let slv = TransysSolver::new(&Grc::new(bts.ctx()));
         let lift = TsLift::new(uts);
         Self { bts, slv, lift }
@@ -39,16 +38,20 @@ impl PredProp {
 
 impl IC3 {
     pub fn prep_prop_base(&mut self) -> bool {
-        assert!(self.solvers.is_empty());
         if self.predprop.is_none() {
             return true;
         }
-        assert!(self.tsctx.bad.len() == 1);
-        let mut slv = TransysSolver::new(&self.tsctx);
-        for init in self.tsctx.init.clone() {
-            slv.add_clause(&init);
-        }
-        if slv.solve(&self.tsctx.bad) {
+        let mut base;
+        let slv = if let Some(slv) = self.solvers.first_mut() {
+            slv
+        } else {
+            base = TransysSolver::new(&self.tsctx);
+            for init in &self.tsctx.init {
+                base.add_clause(init);
+            }
+            &mut base
+        };
+        if slv.solve(&[self.tsctx.bad[self.prop]]) {
             let (input, bad) = slv.trivial_pred();
             self.add_obligation(ProofObligation::new(
                 0,
@@ -59,6 +62,11 @@ impl IC3 {
             ));
             info!("counter-example found in base checking");
             return false;
+        }
+        // Shared frames must learn against the original transition relation.
+        // Local BMC also needs the original constraints at the bad endpoint.
+        if self.tsctx.bad.len() > 1 || self.cfg.abs_cst || self.cfg.abs_trans {
+            return true;
         }
         let ts = &mut *self.ts;
         for &b in ts.bad.iter().chain(&ts.output) {
@@ -73,7 +81,8 @@ impl IC3 {
     pub fn pred_prop_get_bad(&mut self) -> Option<(LitVec, Vec<LitVec>)> {
         let start = Instant::now();
         let predprop = self.predprop.as_mut().unwrap();
-        let res = predprop.slv.solve(&predprop.bts.bad);
+        let target = [!self.tsctx.bad[self.prop], predprop.bts.bad[self.prop]];
+        let res = predprop.slv.solve(&target);
         self.statistic.block.get_bad_time += start.elapsed();
         let order = |i: usize, cube: &mut [Lit]| -> bool {
             match i {
@@ -93,11 +102,7 @@ impl IC3 {
             predprop.lift.complex_lift(
                 &mut predprop.slv,
                 predprop.bts.latch.iter(),
-                predprop
-                    .bts
-                    .bad
-                    .iter()
-                    .chain(predprop.bts.constraint.iter()),
+                target.iter().chain(predprop.bts.constraint.iter()),
                 order,
             )
         })

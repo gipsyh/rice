@@ -1,5 +1,5 @@
 use super::IC3;
-use crate::McResult;
+use crate::{McResult, McState, tracer::StateTracerIf};
 use ratatui::crossterm::terminal;
 use ratatui::{
     style::Stylize,
@@ -14,6 +14,15 @@ fn term_width() -> usize {
 }
 
 impl IC3 {
+    pub(super) fn trace_depth(&mut self, depth: usize) {
+        let prop = self.rst.bwd_prop(self.prop);
+        let state = McState::Running(Some(depth));
+        self.tracer.trace_state(prop, state);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.trace_state(prop, state);
+        }
+    }
+
     #[inline]
     pub(super) fn format_frame_line(&self) -> Line<'static> {
         let tw = term_width();
@@ -43,12 +52,17 @@ impl IC3 {
 /// When truncated:
 ///   `Frames [80]  …+62 34 89 12 45 23 67 ∞ 156`
 fn format_frame_line(ic3: &IC3, tw: usize) -> Line<'static> {
-    let num_frames = ic3.frame.len();
+    let num_frames = ic3.level() + 1;
     let total = num_frames + 1;
     let inf_count = ic3.frame.inf.len();
 
     // Visual widths of the fixed parts (char count, not bytes).
-    let prefix_text = format!("Frames [{}]  ", total);
+    let label = if ic3.tsctx.bad.len() > 1 {
+        format!("P{} Frames", ic3.rst.bwd_prop(ic3.prop))
+    } else {
+        "Frames".to_owned()
+    };
+    let prefix_text = format!("{label} [{total}]  ");
     let prefix_vw = prefix_text.chars().count();
     // "∞ N" — "∞" is 1 column wide.
     let suffix_vw = 2 + inf_count.to_string().len(); // "∞ " + digits
@@ -83,7 +97,7 @@ fn format_frame_line(ic3: &IC3, tw: usize) -> Line<'static> {
     // ── Assemble the styled message ──────────────────────────────────
     let mut spans = vec![
         Span::raw("  "),
-        Span::raw("Frames").green().bold(),
+        Span::raw(label).green().bold(),
         Span::raw(" "),
         Span::raw(format!("[{total}]")).green(),
         Span::raw("  "),

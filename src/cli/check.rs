@@ -143,7 +143,10 @@ pub fn check(mut chk: CheckConfig, cfg: EngineConfig) -> anyhow::Result<()> {
 
     if !is_portfolio {
         engine.add_tracer(Box::new(LogTracer::new(cfg.as_ref())));
-        if let Some(tui) = tui.clone() {
+        // IC3 manages its renderer across per-property Finished events.
+        if let Some(tui) = tui.clone()
+            && !cfg.is_ic3()
+        {
             engine.add_tracer(Box::new(tui));
         }
     }

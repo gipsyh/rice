@@ -57,6 +57,24 @@ rIC3 can be compiled on both Linux and macOS.
   - 16-threads Portfolio ```ric3 check <AIGER/BTOR> portfolio```
   - single-thread IC3 ```ric3 check <AIGER/BTOR> ic3```
 
+### Incremental multi-property IC3
+
+```sh
+ric3 check model.btor2 ic3 --prop 2,0,1
+ric3 check model.aag --cert witness ic3
+```
+
+IC3 checks the selected properties in order, or all properties in model order
+when `--prop` is omitted. One engine preprocesses their combined cone of influence
+and reuses the SAT solvers, frame lemmas and inductive invariants. Each property
+starts at depth zero with its own proof obligations. A counterexample or a
+bounded `UNKNOWN` allows the next property to run. `--end` applies per property
+and `--time-limit` covers the whole batch.
+
+Results use the original zero-based property IDs. With multiple properties,
+`--cert witness` writes `witness_p2`, `witness_p0`, etc. for decided properties.
+For a single property, the given file name is used unchanged.
+
 ### Docker
 - build image: ```docker build -t ric3 .```
 - run: ```docker run -v <AIGER/BTOR>:/model.<aig/btor> ric3 check model.<aig/btor> portfolio```

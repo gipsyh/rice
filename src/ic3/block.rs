@@ -5,7 +5,7 @@ use crate::ic3::{
     proofoblig::ProofObligation,
 };
 use log::{debug, info};
-use logicrs::{LitOrdVec, LitVec, satif::Satif};
+use logicrs::{Lit, LitOrdVec, LitVec, satif::Satif};
 use std::time::Instant;
 
 pub enum BlockResult {
@@ -30,11 +30,9 @@ impl IC3 {
         (self.level() + 1, cube)
     }
 
-    fn generalize(&mut self, mut po: ProofObligation, mic_type: MicType) -> bool {
+    fn generalize(&mut self, po: ProofObligation, mic_type: MicType) -> bool {
         let Some(mut mic) = self.solvers[po.frame - 1].inductive_core() else {
-            po.frame += 1;
-            self.add_obligation(po.clone());
-            return self.add_lemma(po.frame - 1, po.state.as_litvec().clone(), false, Some(po));
+            return self.learn_block(po.frame, po.state.as_litvec().clone(), po);
         };
         let original_cube_size = mic.len();
         mic = self.mic(po.frame, mic, &[], mic_type);
@@ -44,12 +42,18 @@ impl IC3 {
             self.mab_feedback(&po, original_cube_size, generalized_cube_size, frame);
         }
         self.statistic.avg_po_cube_len += po.state.len();
-        po.push_to(frame);
-        self.add_obligation(po.clone());
-        if self.add_lemma(frame - 1, mic.clone(), false, Some(po)) {
-            return true;
-        }
-        false
+        self.learn_block(frame - 1, mic, po)
+    }
+
+    fn learn_block(&mut self, frame: usize, cube: LitVec, mut po: ProofObligation) -> bool {
+        // A multi-property visit owns one target at one depth. Share the
+        // learned clause, but never reschedule its suffix under another bad.
+        let successor = (self.tsctx.bad.len() == 1).then(|| {
+            po.push_to(frame + 1);
+            self.add_obligation(po.clone());
+            po
+        });
+        self.add_lemma(frame, cube, false, successor)
     }
 
     #[allow(unused)]
@@ -76,6 +80,10 @@ impl IC3 {
     }
 
     pub fn block(&mut self, limit: Option<f64>) -> BlockResult {
+        self.block_target(limit, self.tsctx.bad[0])
+    }
+
+    pub(super) fn block_target(&mut self, limit: Option<f64>, bad: Lit) -> BlockResult {
         let mut noc = 0;
         loop {
             // Checked before popping so an empty queue still observes an interrupt.
@@ -97,7 +105,7 @@ impl IC3 {
             if self.tsctx.cube_subsume_init(&po.state) {
                 if self.cfg.abs_cst || self.cfg.abs_trans {
                     self.add_obligation(po.clone());
-                    if self.check_cex_by_bmc(po.depth) {
+                    if self.check_cex_by_bmc(po.depth, bad) {
                         return BlockResult::Failure(po.depth);
                     }
                     self.obligations.clear();
@@ -112,7 +120,9 @@ impl IC3 {
                 }
             }
             if let Some((bf, _)) = self.frame.trivial_contained(Some(po.frame), &po.state) {
-                if let Some(bf) = bf {
+                if let Some(bf) = bf
+                    && self.tsctx.bad.len() == 1
+                {
                     po.push_to(bf + 1);
                     self.add_obligation(po);
                 }

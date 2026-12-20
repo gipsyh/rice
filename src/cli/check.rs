@@ -59,6 +59,10 @@ impl TracerIf for CertTracer {}
 
 #[intertrait::cast_to]
 impl CertTracerIf for CertTracer {
+    fn need_proof(&self) -> bool {
+        self.chk.cert.is_some() || self.chk.certify
+    }
+
     fn trace_cert(&mut self, c: &McCertificate) {
         let (prop, is_sat) = match c {
             McCertificate::Bl(McBlCertificate::SAT(cex)) => (cex.prop, true),
@@ -66,6 +70,9 @@ impl CertTracerIf for CertTracer {
             McCertificate::Wl(McWlCertificate::SAT(cex)) => (cex.prop, true),
             McCertificate::Wl(McWlCertificate::UNSAT(proof)) => (proof.prop, false),
         };
+        if !is_sat && !self.need_proof() {
+            return;
+        }
         let frontend = self.frontend.get_mut().unwrap();
         let cert = match c {
             McCertificate::Bl(cert) => frontend.bl_certificate(cert.clone()),
@@ -121,7 +128,6 @@ pub fn check(mut chk: CheckConfig, cfg: EngineConfig) -> anyhow::Result<()> {
         .with_context(|| format!("failed to resolve model file: {}", chk.model.display()))?;
     info!("the model to be checked: {}", chk.model.display());
 
-    let tui = chk.ui.then(|| UiRenderer::new(cfg.as_ref())).flatten();
     let mut frontend = frontend_from_model(&chk.model)?;
     let is_portfolio = cfg.is_portfolio();
     let mut engine: Box<dyn Engine> = match cfg.clone() {
@@ -141,6 +147,11 @@ pub fn check(mut chk: CheckConfig, cfg: EngineConfig) -> anyhow::Result<()> {
         }
     };
 
+    let multi_prop = cfg.check_multi_props(engine.result.len());
+    // The single-result renderer closes on the first Finished event.
+    let tui = (chk.ui && !(cfg.is_ic3() && multi_prop))
+        .then(|| UiRenderer::new(cfg.as_ref()))
+        .flatten();
     if !is_portfolio {
         engine.add_tracer(Box::new(LogTracer::new(cfg.as_ref())));
         if let Some(tui) = tui.clone() {
@@ -152,7 +163,6 @@ pub fn check(mut chk: CheckConfig, cfg: EngineConfig) -> anyhow::Result<()> {
     }
     engine.add_tracer(Box::new(ResultTracer));
     if chk.need_cert() {
-        let multi_prop = cfg.check_multi_props(engine.result.len());
         engine.add_tracer(Box::new(CertTracer {
             frontend: Mutex::new(frontend),
             chk,

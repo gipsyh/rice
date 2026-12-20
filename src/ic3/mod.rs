@@ -29,6 +29,7 @@ mod frame;
 mod localabs;
 mod mab;
 mod mic;
+mod multi;
 mod predprop;
 mod proofoblig;
 mod propagate;
@@ -112,7 +113,12 @@ pub struct IC3Config {
     #[arg(long = "parent-lemma", action = ArgAction::Set, default_value_t = true)]
     pub parent_lemma: bool,
 
-    /// predicate property
+    /// Maximum rounds per depth in multi-property IC3. Set unfinished targets
+    /// aside and continue with the others. By default there is no round limit.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub prop_rounds: Option<u32>,
+
+    /// Predicate property (single property only)
     #[arg(long = "pred-prop", default_value_t = false)]
     pub pred_prop: bool,
 
@@ -131,6 +137,10 @@ impl Default for IC3Config {
 impl IC3Config {
     pub fn validate(&self, num_prop: usize) {
         self.base.validate::<IC3>(num_prop);
+        assert!(
+            !self.check_multi_props(num_prop) || !self.pred_prop,
+            "--pred-prop assumes a single property, select one with --prop"
+        );
         assert!(
             !(self.dynamic && self.drop_po),
             "cannot enable both dynamic and drop-po"
@@ -341,7 +351,14 @@ impl IC3 {
 }
 
 impl Engine for IC3 {
+    fn support_multi_prop() -> bool {
+        true
+    }
+
     fn check(&mut self) -> MpMcResult {
+        if self.tsctx.num_prop() != 1 {
+            return self.check_multi();
+        }
         let prop = self.rst.bwd_prop(0);
         if self.predprop.is_some() {
             self.tracer.trace_state(prop, McState::Running(Some(0)));
@@ -435,36 +452,53 @@ impl Engine for IC3 {
 }
 
 impl IC3 {
+    /// Proof for a single selected property. For multi-property runs, register
+    /// a certificate tracer before checking to collect proofs as they are found.
     pub fn proof(&mut self) -> BlProof {
+        assert_eq!(
+            self.tsctx.bad.len(),
+            1,
+            "use a certificate tracer for multiple properties"
+        );
+        let invariants = self.inner_invariant();
+        self.proof_for(self.rst.bwd_prop(0), invariants)
+    }
+
+    fn proof_for(&self, prop: usize, mut invariants: Vec<LitVec>) -> BlProof {
         let mut proof = self.ots.clone();
-        if let Some(iv) = self.rst.init_var() {
+        // Certificate-only variables must not change the shared restore map.
+        let mut rst = self.rst.clone();
+        if let Some(iv) = rst.init_var() {
             let piv = proof.add_init_var();
-            self.rst.add_restore(iv, piv);
+            rst.add_restore(iv, piv);
         }
-        let mut invariants = self.inner_invariant();
-        for c in self.ts.constraint.clone() {
-            proof
-                .rel
-                .migrate(&self.ts.rel, c.var(), &mut self.rst.bvmap);
+        for &c in &self.ts.constraint {
+            proof.rel.migrate(&self.ts.rel, c.var(), &mut rst.bvmap);
             invariants.push(LitVec::from(!c));
         }
         let mut invariants: LitVvec = invariants
             .iter()
-            .map(|l| LitVec::from_iter(l.iter().map(|l| self.rst.restore(*l))))
+            .map(|l| LitVec::from_iter(l.iter().map(|l| rst.restore(*l))))
             .collect();
-        invariants.extend(self.rst.eq_invariant());
+        invariants.extend(rst.eq_invariant());
         let certifaiger_dnf: Vec<_> = invariants
             .into_iter()
             .map(|c| proof.rel.new_and(c))
             .collect();
         let invariants = proof.rel.new_or(certifaiger_dnf);
-        let prop = self.rst.bwd_prop(0);
         proof.bad = LitVec::from(proof.rel.new_or([invariants, proof.bad[prop]]));
         BlProof { proof, prop }
     }
 
+    /// Counterexample for a single selected property. Multi-property runs
+    /// stream each witness to certificate tracers before reusing the solver.
     pub fn cex(&mut self) -> BlCex {
-        let mut res = if let Some(res) = self.localabs.cex() {
+        assert_eq!(
+            self.tsctx.bad.len(),
+            1,
+            "use a certificate tracer for multiple properties"
+        );
+        let res = if let Some(res) = self.localabs.cex() {
             res
         } else {
             let mut res = BlCex::default();
@@ -482,6 +516,10 @@ impl IC3 {
             }
             res
         };
+        self.restore_cex(res, self.rst.bwd_prop(0))
+    }
+
+    fn restore_cex(&self, mut res: BlCex, prop: usize) -> BlCex {
         let iv = self.rst.init_var();
         res = res.filter_map(|l| {
             (iv != Some(l.var()))
@@ -491,7 +529,7 @@ impl IC3 {
         for s in res.state.iter_mut() {
             *s = self.rst.restore_eq_state(s);
         }
-        res.prop = self.rst.bwd_prop(0);
+        res.prop = prop;
         res.exact_state(&self.ots, true);
         res
     }

@@ -109,3 +109,112 @@ fn bound_does_not_prevent_a_proof() {
         assert_eq!(events.iter().filter(|&&r| r == McResult::UNSAT).count(), 1);
     }
 }
+
+#[test]
+fn multi_ic3_reuses_one_reachable_model_across_batches() {
+    let mut ts = Transys::new();
+    let toggle = ts.new_var();
+    ts.add_latch(toggle, Some(Lit::FALSE), !toggle.lit());
+    for _ in 0..1024 {
+        let x = ts.new_var();
+        ts.add_latch(x, Some(Lit::FALSE), x.lit());
+        ts.bad.push(ts.rel.new_and([toggle.lit(), !x.lit()]));
+    }
+    let mut cfg = IC3Config::default();
+    cfg.preproc.preproc = false;
+    let mut ic3 = IC3::new(cfg, ts, VarSymbols::default());
+    let results = ic3.check();
+    assert_eq!(results.as_slice(), &[McResult::SAT(1); 1024]);
+    assert_eq!(ic3.solvers.len(), 2);
+    assert_eq!(ic3.solvers[1].statistic().num_solve, 1);
+}
+
+#[test]
+fn multi_ic3_extracts_proofs_before_the_last_property_finishes() {
+    let mut ts = counter(3);
+    let stuck = ts.new_var();
+    ts.add_latch(stuck, Some(Lit::FALSE), stuck.lit());
+    let lo = ts.latch[0].lit();
+    ts.bad.extend([stuck.lit(), lo, !lo, stuck.lit()]);
+    let mut cfg = IC3Config::default();
+    cfg.preproc.preproc = false;
+    cfg.prop = vec![4, 0, 2, 1];
+    let mut ic3 = IC3::new(cfg, ts, VarSymbols::default());
+    ic3.add_tracer(Box::new(TerminateAtDepth(ic3.get_ctrl(), 2)));
+    let (tx, rx) = state_channel_tracer();
+    ic3.add_tracer(Box::new(tx));
+    let res = ic3.check();
+    assert_eq!(
+        res.as_slice(),
+        &[
+            McResult::Unknown(Some(1)),
+            McResult::UNSAT,
+            McResult::SAT(1),
+            McResult::Unknown(None),
+            McResult::UNSAT,
+        ]
+    );
+    let mut done = [false; 5];
+    for (p, state) in rx.try_iter() {
+        assert_ne!(p, 3);
+        assert!(!done[p], "event after P{p} finished: {state:?}");
+        if let McState::Finished(result) = state {
+            assert_eq!(result, res[p]);
+            done[p] = true;
+        }
+    }
+    assert_eq!(done, [true, true, true, false, true]);
+}
+
+#[test]
+fn multi_ic3_keeps_spurious_outputs_out_of_witnesses() {
+    use crate::tracer::witness_channel_tracer;
+    let mut ts = counter(3);
+    let x = ts.new_var();
+    let y = ts.new_var();
+    ts.add_input(x);
+    ts.add_input(y);
+    ts.constraint.push(!y.lit());
+    let lo = ts.latch[0].lit();
+    let and = ts.rel.new_and([lo, x.lit()]);
+    let other = ts.rel.new_and([lo, !x.lit()]);
+    ts.bad.extend([and, other, and, x.lit(), y.lit()]);
+    for preproc in [false, true] {
+        let mut cfg = IC3Config::default();
+        cfg.preproc.preproc = preproc;
+        cfg.prop = vec![5, 4, 3, 2, 1, 0];
+        let mut engine = IC3::new(cfg, ts.clone(), VarSymbols::default());
+        let (tx, rx) = witness_channel_tracer();
+        engine.add_tracer(Box::new(tx));
+        let res = engine.check();
+        assert_eq!(
+            res.as_slice(),
+            &[
+                McResult::SAT(3),
+                McResult::SAT(1),
+                McResult::SAT(1),
+                McResult::SAT(1),
+                McResult::SAT(0),
+                McResult::UNSAT
+            ]
+        );
+        let mut seen = [false; 6];
+        for cert in rx.try_iter() {
+            let p = match cert.into_bl().unwrap() {
+                McBlCertificate::SAT(mut cex) => {
+                    assert_eq!(res[cex.prop], McResult::SAT(cex.len() - 1));
+                    cex.exact_state(&ts, true);
+                    cex.prop
+                }
+                McBlCertificate::UNSAT(proof) => {
+                    assert_eq!(proof.prop, 5);
+                    assert_eq!(run(ic3(10, false, proof.proof)).0, McResult::UNSAT);
+                    proof.prop
+                }
+            };
+            assert!(!seen[p]);
+            seen[p] = true;
+        }
+        assert!(seen.into_iter().all(|s| s));
+    }
+}

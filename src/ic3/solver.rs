@@ -122,9 +122,18 @@ impl IC3 {
     }
 
     pub(super) fn get_pred(&mut self, frame: usize, strengthen: bool) -> (LitVec, Vec<LitVec>) {
+        let cls = self.solvers[frame - 1].get_assump().clone();
+        self.get_pred_with_target(frame, strengthen, cls)
+    }
+
+    pub(super) fn get_pred_with_target(
+        &mut self,
+        frame: usize,
+        strengthen: bool,
+        mut cls: LitVec,
+    ) -> (LitVec, Vec<LitVec>) {
         let start = Instant::now();
         let solver = &mut self.solvers[frame - 1];
-        let mut cls: LitVec = solver.get_assump().clone();
         let mut cst = self.ts.constraint.clone();
         cls.retain(|l| self.localabs.refine_has(l.var()));
         cst.retain(|l| self.localabs.refine_has(l.var()));

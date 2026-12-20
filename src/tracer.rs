@@ -16,6 +16,11 @@ pub trait StateTracerIf: TracerIf {
 }
 
 pub trait CertTracerIf: TracerIf {
+    /// Counterexample-only consumers can avoid building large proof circuits.
+    fn need_proof(&self) -> bool {
+        true
+    }
+
     /// Trace cert
     fn trace_cert(&mut self, _c: &McCertificate) {}
 }
@@ -102,6 +107,10 @@ impl Tracer {
 
     pub fn need_cert(&self) -> bool {
         !self.cert.is_empty()
+    }
+
+    pub fn need_proof(&self) -> bool {
+        self.cert.iter().any(|t| t.need_proof())
     }
 
     pub fn trace_cert(&mut self, c: &McCertificate) {
